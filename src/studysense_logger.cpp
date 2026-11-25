@@ -148,11 +148,14 @@ void StudySenseLoggerTask(void *) {
             const uint32_t aiAls = g_ai_als_sum;
             const uint32_t aiMotion = g_ai_motion_mean_sum;
             const uint32_t aiPeak = g_ai_motion_peak_max;
+            const int32_t aiTemp = g_ai_temperature_sum_centi;
+            const uint32_t aiHumidity = g_ai_humidity_sum_centi;
+            const uint32_t aiClock = HAL_RCC_GetHCLKFreq();
             taskEXIT_CRITICAL();
-            char diagnostic[220] = {};
+            char diagnostic[320] = {};
             const int k = snprintf(diagnostic, sizeof(diagnostic),
                 "# AI_STATUS,trained=%lu,status=%lu,class_id=%lu,collecting=%lu,"
-                "windows=%lu,cycles=%lu,last_als_sum=%lu,last_motion_sum=%lu,last_peak=%lu\r\n",
+                "windows=%lu,cycles=%lu,last_als_sum=%lu,last_motion_sum=%lu,last_peak=%lu,last_temp_sum=%ld,last_humidity_sum=%lu,clock_hz=%lu\r\n",
                 static_cast<unsigned long>(trained),
                 static_cast<unsigned long>(aiStatus),
                 static_cast<unsigned long>(aiLabel),
@@ -161,7 +164,10 @@ void StudySenseLoggerTask(void *) {
                 static_cast<unsigned long>(aiCycles),
                 static_cast<unsigned long>(aiAls),
                 static_cast<unsigned long>(aiMotion),
-                static_cast<unsigned long>(aiPeak));
+                static_cast<unsigned long>(aiPeak),
+                static_cast<long>(aiTemp),
+                static_cast<unsigned long>(aiHumidity),
+                static_cast<unsigned long>(aiClock));
             if (k > 0 && k < static_cast<int>(sizeof(diagnostic))) writeLine(diagnostic);
         }
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(2000));
