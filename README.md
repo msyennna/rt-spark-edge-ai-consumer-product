@@ -1,4 +1,4 @@
-# RT-Spark Edge AI Consumer Product
+# RT-Spark Edge AI Consumer Product.
 
 BCA182 Embedded Systems Programming — Laboratory Activity 4  
 Design and Development of an Edge AI Consumer Product
