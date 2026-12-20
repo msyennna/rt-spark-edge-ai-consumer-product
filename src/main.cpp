@@ -9,6 +9,7 @@
 #include "studysense_logger.h"
 #include "motion_probe.h"
 #include "studysense_inference.h"
+#include "local_ui.h"
 
 volatile uint32_t g_led_count = 0;
 volatile uint32_t g_health_count = 0;
@@ -20,6 +21,7 @@ volatile uint32_t g_led_stack_free_words = 0;
 volatile uint32_t g_boot_error = 0;
 
 static TaskHandle_t g_led_handle = nullptr;
+static TaskHandle_t g_ui_handle = nullptr;
 
 static void LEDTask(void *)
 {
@@ -50,6 +52,9 @@ static void DiagnosticsTask(void *)
         g_min_ever_free_heap_bytes = (uint32_t)xPortGetMinimumEverFreeHeapSize();
         if (g_led_handle != nullptr) {
             g_led_stack_free_words = (uint32_t)uxTaskGetStackHighWaterMark(g_led_handle);
+        }
+        if (g_ui_handle != nullptr) {
+            g_ui_stack_free_words = (uint32_t)uxTaskGetStackHighWaterMark(g_ui_handle);
         }
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(2000));
     }
@@ -121,6 +126,12 @@ int main(void)
     // Collect 5 validated sensor snapshots and classify only if a real model is installed.
     if (xTaskCreate(StudySenseInferenceTask, "SS_AI", 512, nullptr, 1, nullptr) != pdPASS) {
         g_boot_error = 11;
+        for (;;) {}
+    }
+
+    // Local UI (Phase 1: compiling stub; pins unverified behind board_ui_pins.h).
+    if (xTaskCreate(LocalUITask, "LocalUI", 512, nullptr, 1, &g_ui_handle) != pdPASS) {
+        g_boot_error = 12;
         for (;;) {}
     }
 
