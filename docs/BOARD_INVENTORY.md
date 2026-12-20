@@ -8,10 +8,10 @@ The lab requires every **physically available, functioning** onboard sensor / mo
 | ICM20608 6-axis IMU | TBD | TBD | TBD | To decide |
 | AHT10 temperature/humidity | TBD | TBD | TBD | To decide |
 | AP3216C light/proximity | TBD | TBD | TBD | To decide |
-| LCD | TBD | TBD | TBD | Feedback/diagnostics |
-| Buttons | TBD | TBD | TBD | Input |
-| LED or LED matrix | TBD | TBD | TBD | Feedback/diagnostics |
-| Buzzer | TBD | TBD | TBD | Feedback/diagnostics |
+| LCD | TBD | TBD | TBD | Local UI output (Phase 1 stub, pins TBD — see `docs/LOCAL_UI.md`) |
+| Buttons | TBD | TBD | TBD | Local UI input (Phase 1 stub, pins TBD — see `docs/LOCAL_UI.md`) |
+| LED or LED matrix | TBD | TBD | TBD | Local UI feedback (PF12 owned by LEDTask; extra LEDs TBD — see `docs/LOCAL_UI.md`) |
+| Buzzer | TBD | TBD | TBD | Local UI alert feedback (Phase 1 stub, pins/type TBD — see `docs/LOCAL_UI.md`) |
 | Wi-Fi module | TBD | TBD | TBD | Optional communication/diagnostics |
 | RTC | TBD | TBD | TBD | If fitted |
 | External flash / microSD | TBD | TBD | TBD | If fitted |

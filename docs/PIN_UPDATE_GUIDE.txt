@@ -1,0 +1,649 @@
+================================================================================
+STUDYSENSE LOCAL UI - PHASE 2 PIN UPDATE GUIDE
+Replacing Phase 1 placeholder UI pins with verified RT-Spark (Spark-1 HW1.1) pins
+================================================================================
+Repository : C:\Users\amaru\OneDrive\Desktop\rt-spark-edge-ai-consumer-product
+Branch     : feature/local-ui
+Current UI state: Phase 1, include/board_ui_pins.h:21 has UI_PINS_VERIFIED 0.
+                  No LCD, button, buzzer, or extra LED pin is claimed or driven.
+
+RULES BEFORE YOU START
+- Never guess a pin, active level, bus, or timer channel. Use only pins verified
+  on the Spark-1 HW1.1 schematic and by physical inspection of your board.
+- Keep UI_PINS_VERIFIED at 0 until the pin table is filled, the LCD backend and
+  HAL helpers are implemented, and all three Phase 2 #error guards are removed.
+- Do not reuse any resource listed in Section 2.
+- Do not edit include/studysense_model_generated.h, include/FreeRTOSConfig.h, or
+  platformio.ini as part of the pin update.
+- Local only: no git commit, no git push, no pull request.
+
+================================================================================
+1. QUICK OVERVIEW
+================================================================================
+
+What is stubbed right now (UI_PINS_VERIFIED 0)
+- include/board_ui_pins.h:21 defines UI_PINS_VERIFIED 0. The Phase 2 TBD table
+  (lines 35-73) is excluded by the preprocessor. Derived capability macros
+  (lines 78-96) resolve to UI_LCD_PRESENT 0, UI_BUTTON_COUNT 0,
+  UI_BUZZER_TYPE 0, UI_LED_COUNT 0.
+- src/lcd_driver.cpp:8-25: because UI_LCD_PRESENT is 0, the five pixel-backend
+  functions lcdInit(), lcdSetBacklight(), lcdFillRect(), lcdBlitMono(), and
+  lcdFlush() (lines 11-22) are clean no-ops. The #else branch at lines 23-25 is
+  a deliberate #error, so setting UI_PINS_VERIFIED 1 without implementing the
+  backend stops the build.
+- src/local_ui.cpp:57-69: because UI_PINS_VERIFIED is 0, the Phase 2 #error at
+  line 58 is excluded. halUiInit(), halButtonRawA(), halButtonRawB(),
+  halBuzzerWrite(), and halLedWrite() (lines 61-69) are clean no-ops. No pin is
+  configured or driven.
+- The Phase 1 firmware still boots, and the complete UI logic is exercised by
+  host tests/renders. Leaving UI_PINS_VERIFIED at 0 means the Phase 2 pin
+  update adds zero RAM/Flash cost until real pins are verified.
+
+What stays untouched during the pin update
+- All claimed pins and reserved resources in Section 2.
+- Existing tasks and behavior: LEDTask heartbeat on PF12 (src/main.cpp:26-34),
+  SensorProbe/AHT21/MotionTasks, SS_AI inference, and the SS_Log 23-column CSV
+  plus "# AI_STATUS" diagnostic line on USART1 (src/studysense_logger.cpp).
+- include/studysense_model_generated.h, include/FreeRTOSConfig.h, and
+  platformio.ini (keep the existing env rt_spark_f407zg, ST-LINK upload
+  protocol, and 115200 monitor speed).
+- UI palette, fonts, text helpers, vector primitives, and 240x240 / 320x240
+  layout (the layout needs changes only if the real panel is a different
+  resolution; see Section 3.4).
+- The 288 B static LocalUITask call chain and the static .bss UI state
+  (g_ui_state, g_ui_snapshot, g_ui_aht in src/local_ui.cpp:372-374).
+
+Where to inspect the physical board vs. the Spark-1 HW1.1 schematic
+- Physical board inspection (what is actually fitted):
+  * Board revision/silkscreen and crystal/oscillator parts.
+  * LCD: panel fitted, flex/ribbon marking, controller IC marking, resolution,
+    orientation, backlight circuit, and which header/connector it uses.
+  * Buttons: how many tactile switches are fitted, their silkscreen labels, and
+    any pull resistors or RC debounce parts nearby.
+  * Buzzer: fitted or not, package marking, active vs passive, and driver
+    transistor/resistor parts nearby.
+  * Extra LEDs besides PF12: count, color, and nearby series resistors or
+    transistors.
+  * ST-LINK header and USB/UART routing (which USART goes to the USB bridge).
+- Schematic inspection (exact electrical facts):
+  * Exact MCU port/pin names and alternate functions for the LCD bus, CS, DC,
+    RST, BLK, buttons, buzzer, and extra LEDs.
+  * Bus type and signals: SPI instance and SCK/MOSI/MISO/CS, or FSMC/parallel
+    data/control lines; timer channel and pin for a passive buzzer PWM.
+  * Active levels: button polarity, backlight enable polarity, buzzer drive
+    polarity (including any inverting transistor), LED polarity.
+  * Pull-up/pull-down resistors, series resistors, driver transistors, and
+    whether LCD reset/backlight are GPIO-controlled or tied off.
+  * Any shared/conflicting pins or solder bridges against the claimed list.
+  * Record schematic revision, fitted/not-fitted status, and any exceptions in
+    docs/BOARD_INVENTORY.md (lines 5-20) and docs/LOCAL_UI.md (Section 5,
+    lines 208-243). Do not finalize values from a generic board manifest.
+
+================================================================================
+2. CLAIMED PINS & RESERVED RESOURCES (DO NOT REUSE)
+================================================================================
+
+PF12 - LEDTask heartbeat (on-board red LED)
+- Owner: src/main.cpp LEDTask (lines 26-34). GPIOF GPIO_PIN_12 is configured as
+  push-pull output at src/main.cpp:82-89, initialized high, and toggled every
+  500 ms (lines 30 and 32). The task is created at line 91.
+- Never assign PF12 to an LCD control pin, button, buzzer, or extra UI LED.
+  include/board_ui_pins.h:14-15 and 63-69 explicitly exclude PF12 from
+  UI_LED_COUNT_CFG.
+
+PF0 (SDA) / PF1 (SCL) - I2C2 sensors
+- Owner: src/sensor_probe.cpp (header comment line 3; InitializeI2C2 lines
+  54-78: GPIOF pins 0 and 1, AF4 open-drain, internal pull-up, 100 kHz).
+  include/sensor_probe.h:51-52 documents PF1 = I2C2_SCL, PF0 = I2C2_SDA.
+- Devices: ICM20608 @ 0x68 and AP3216C @ 0x1E. Do not reconfigure these pins or
+  the I2C2 peripheral for UI use.
+
+PE0 (SCL) / PE1 (SDA) - AHT21 software I2C
+- Owner: src/aht21_probe.cpp (header lines 1-3; SCL = GPIO_PIN_0 line 22 and
+  SDA = GPIO_PIN_1 line 23 on GPIOE, lines 27-32). AHT21 is at 7-bit address
+  0x38 (write 0x70 / read 0x71, lines 24-25). This bus is separate from I2C2.
+  Do not reuse PE0/PE1.
+
+PA9 (TX) / PA10 (RX) - USART1 diagnostic logger
+- Owner: src/studysense_logger.cpp (header line 2; GPIOA pins 9 and 10 in AF7
+  at lines 25-34; USART1 115200 8N1 at lines 36-43).
+- Emits the 23-column CSV log and a human-readable "# AI_STATUS,..." line
+  every 5th log entry (lines 138-172). platformio.ini:11 sets monitor_speed =
+  115200. Keep PA9/PA10 and USART1 working unchanged.
+
+SysTick - HAL 1 ms tick + FreeRTOS tick
+- src/main.cpp:144-155: SysTick_Handler() calls HAL_IncTick() and, once the
+  scheduler is running, xPortSysTickHandler().
+- include/FreeRTOSConfig.h:12-13 sets configCPU_CLOCK_HZ = SystemCoreClock and
+  configTICK_RATE_HZ = 1000; lines 50-52 document the shared SysTick handler.
+- Do not add another SysTick handler, change its priority, or stop/reconfigure
+  it from UI code.
+
+DWT->CYCCNT - sensor/AI timing
+- src/aht21_probe.cpp:35-38 uses SystemCoreClock and DWT->CYCCNT for delayUs();
+  lines 123-125 enable CoreDebug DEMCR TRCENA, clear DWT->CYCCNT, and enable
+  DWT_CTRL_CYCCNTENA_Msk.
+- src/studysense_inference.cpp:77-79 enables the cycle counter the same way and
+  lines 124-126 measure inference cycles with DWT->CYCCNT.
+- UI code must not read, clear, disable, or modify DWT->CYCCNT, CoreDebug, or
+  the TRCENA/CYCCNTENA bits.
+
+Runtime clock note (SystemCoreClock, currently 16 MHz HSI)
+- The firmware currently runs from the 16 MHz HSI clock and does not
+  reconfigure SystemCoreClock (docs/LOCAL_UI.md:25; include/FreeRTOSConfig.h:12
+  uses configCPU_CLOCK_HZ = SystemCoreClock).
+- Derive any SPI prescaler, FSMC timing, or PWM prescaler/period/duty from
+  SystemCoreClock and/or HAL runtime clock functions (for example
+  HAL_RCC_GetHCLKFreq(), HAL_RCC_GetPCLK1Freq(), or the verified timer kernel
+  clock) at runtime. Do not hard-code 168 MHz, 20 MHz, or any other assumed
+  clock. The placeholder UI_LCD_SPI_HZ 20000000UL at board_ui_pins.h:39 must be
+  replaced/derived, not trusted blindly.
+
+================================================================================
+3. EXACT FILES TO EDIT & WHAT TO CHANGE (IN ORDER)
+================================================================================
+
+Recommended order (this keeps UI_PINS_VERIFIED 0 until everything is ready):
+  A. Fill verified values in include/board_ui_pins.h (leave the flag at 0).
+  B. Implement the LCD backend in src/lcd_driver.cpp and the HAL helpers in
+     src/local_ui.cpp; remove the #error guards at lcd_driver.cpp:24 and
+     local_ui.cpp:58.
+  C. Remove the Phase 2 #error at board_ui_pins.h:72, then change
+     UI_PINS_VERIFIED from 0 to 1 at include/board_ui_pins.h:21.
+  D. Adjust include/ui_theme.h ONLY if the panel is not 240x240 or 320x240.
+  E. Build and verify, then update docs/BOARD_INVENTORY.md and
+     docs/LOCAL_UI.md.
+
+3.1 include/board_ui_pins.h (currently 108 lines; all Phase 2 values are TBD)
+--------------------------------------------------------------------------------
+Flag, geometry, and timings:
+  line 21   #define UI_PINS_VERIFIED 0
+            -> Keep 0 until steps A-E are complete. Flip to 1 last.
+  line 24   #define UI_LCD_WIDTH 240
+  line 25   #define UI_LCD_HEIGHT 240
+            -> Set to the verified panel resolution. 240x240 is the default;
+               320x240 is supported by setting 320 and 240. Other resolutions
+               require include/ui_theme.h changes (Section 3.4).
+  line 28   UI_SPLASH_MS 1500u        (non-blocking splash duration)
+  line 29   UI_LONG_PRESS_MS 800u     (1-button mute long press)
+  line 30   UI_BUZZER_COOLDOWN_MS 3000u
+            -> Keep unless a verified product requirement says otherwise.
+
+Phase 2 fill-in table, inside #if UI_PINS_VERIFIED (lines 35-73):
+  LCD (lines 36-45):
+    line 38  UI_LCD_DRIVER_ST7789 1
+             -> Placeholder controller selector. Replace with the verified
+                controller (or remove/replace this macro and document the
+                controller used by src/lcd_driver.cpp). Do not assume ST7789.
+    line 39  UI_LCD_SPI_HZ 20000000UL
+             -> Placeholder SPI clock. Use the verified bus clock limit and
+                derive the actual prescaler from runtime SystemCoreClock. Not
+                used if the panel is on FSMC/parallel.
+    line 40  UI_LCD_GPIO_PORT GPIOA
+             -> Placeholder single port for LCD control pins. If CS, DC, RST,
+                or BLK are on different GPIO ports, add per-pin port macros
+                (for example UI_LCD_CS_PORT) instead of forcing one port.
+    line 41  UI_LCD_PIN_CS GPIO_PIN_0   -> verified CS pin (plus active level)
+    line 42  UI_LCD_PIN_DC GPIO_PIN_0   -> verified DC/RS pin
+    line 43  UI_LCD_PIN_RST GPIO_PIN_0  -> verified RST pin (or document tied)
+    line 44  UI_LCD_PIN_BLK GPIO_PIN_0  -> verified backlight pin, if fitted
+    line 45  UI_LCD_BLK_ACTIVE_HIGH 1   -> 1 = active HIGH, 0 = active LOW
+                (check NPN/PNP/MOSFET backlight driver polarity)
+  Buttons (lines 47-55):
+    line 48  UI_BUTTON_COUNT_CFG 2
+             -> 1 or 2, matching the verified fitted buttons.
+    line 49  UI_BUTTON_A_PORT GPIOB
+    line 50  UI_BUTTON_A_PIN GPIO_PIN_0
+             -> Verified Button A (KEY0) port/pin. 2-button: short = DIAG page;
+                1-button: short = page, hold >= 800 ms = MUTE.
+    line 51  UI_BUTTON_B_PORT GPIOB
+    line 52  UI_BUTTON_B_PIN GPIO_PIN_0
+             -> Verified Button B (KEY1) port/pin. 2-button: short = MUTE.
+                Unused/ignored when UI_BUTTON_COUNT_CFG is 1.
+    line 53  UI_BUTTON_ACTIVE_LOW 1
+             -> 1 = active LOW (pressed reads 0; internal pull-up assumed),
+                0 = active HIGH. This one macro applies to both buttons; if A
+                and B have different polarities, add per-button macros and
+                handle each in src/local_ui.cpp.
+    line 54  UI_BUTTON_A_LABEL "KEY0" -> footer/event label for Button A
+    line 55  UI_BUTTON_B_LABEL "KEY1" -> footer/event label for Button B
+  Buzzer (lines 57-61):
+    line 58  UI_BUZZER_TYPE_CFG 0
+             -> 0 = none fitted, 1 = active buzzer driven by GPIO level,
+                2 = passive buzzer driven by TIMx PWM.
+    line 59  UI_BUZZER_PORT GPIOB
+    line 60  UI_BUZZER_PIN GPIO_PIN_0
+             -> Verified buzzer port/pin (and timer channel/alternate function
+                in src/local_ui.cpp if type 2).
+    line 61  UI_BUZZER_ACTIVE_HIGH 1 -> 0 if the output is active LOW (for
+                example, if a driver transistor inverts the level).
+  Extra UI LEDs (lines 63-69; PF12 is excluded and owned by LEDTask):
+    line 64  UI_LED_COUNT_CFG 0 -> number of dedicated extra UI LEDs (0 = none)
+    line 65  #if UI_LED_COUNT_CFG > 0
+    line 66  UI_LED_PORT GPIOB
+    line 67  UI_LED_PIN GPIO_PIN_0
+    line 68  UI_LED_ACTIVE_HIGH 1 -> 0 if active LOW
+    line 69  #endif
+             -> The template has one port/pin pair. If more than one LED is
+                fitted, add indexed macros and drive all of them in
+                halLedWrite(). Never use PF12.
+  Phase 2 #error guard (lines 71-73):
+    line 72  #error "UI_PINS_VERIFIED=1: fill in verified RT-Spark HW1.1 UI pins
+             in include/board_ui_pins.h first"
+             -> Remove this line after every TBD value above is filled and the
+                real backend/helpers are implemented.
+
+Derived capability macros (lines 78-96) - do NOT populate manually; they follow
+UI_PINS_VERIFIED and the _CFG values:
+  line 79  UI_LCD_PRESENT (1 when UI_PINS_VERIFIED is 1, else 0 at line 90)
+  line 80  UI_BUTTON_COUNT = UI_BUTTON_COUNT_CFG (else 0 at line 91)
+  line 81  UI_BUZZER_TYPE = UI_BUZZER_TYPE_CFG (else 0 at line 92)
+  line 82  UI_LED_COUNT = UI_LED_COUNT_CFG (else 0 at line 93)
+  lines 83-88 and 94-95  UI_BUTTON_A_LABEL / UI_BUTTON_B_LABEL fallbacks
+Footer strings are derived at lines 98-108:
+  lines 99-101  2 buttons: "[A] DIAG  [B] MUTE" / "[A] BACK  [B] MUTE"
+  lines 102-104 1 button:  "[A] PAGE  HOLD: MUTE" / "[A] BACK  HOLD: MUTE"
+  lines 105-108 0-button fallback strings (leave unchanged)
+
+3.2 src/lcd_driver.cpp (currently 386 lines)
+--------------------------------------------------------------------------------
+Phase 1 no-op backend: lines 8-25.
+  lines 8-22   #if !UI_LCD_PRESENT ... no-op definitions ...
+  lines 23-25  #else / #error "Phase 2: implement the verified LCD panel
+               backend here (SPI/FSMC setup, window writes, DMA/blocking flush
+               using SystemCoreClock-derived timing)" / #endif
+When UI_PINS_VERIFIED is 1, UI_LCD_PRESENT becomes 1, so the compiler takes the
+#else branch. Implement the real backend there (or restructure the #if) and
+remove the line 24 #error.
+
+The five functions declared in include/lcd_driver.h:30-37 and stubbed at
+src/lcd_driver.cpp:11-22:
+  lcdInit() (line 11)
+    - Enable the verified GPIO/SPI or FSMC/DMA/timer clocks and configure the
+      exact pins (SCLK/MOSI/MISO/CS/DC/RST/BLK, or FSMC data/control lines).
+    - Reset and initialize the verified controller: init/gamma sequence,
+      MADCTL/rotation, color order (RGB vs BGR), pixel format RGB565.
+    - Apply the panel's orientation, mirroring, and x/y window offsets that
+      match the physical mounting and UI_LCD_WIDTH/UI_LCD_HEIGHT.
+    - Use runtime-derived clock setup (SystemCoreClock/HAL clock queries).
+      One-time init delays are acceptable only before the task loop starts.
+  lcdSetBacklight(bool on) (line 12)
+    - Drive UI_LCD_PIN_BLK according to UI_LCD_BLK_ACTIVE_HIGH and any verified
+      transistor/MOSFET circuit, or keep no-op if the backlight is tied/not
+      fitted. Called once at LocalUITask start after lcdInit()
+      (src/local_ui.cpp:1356).
+  lcdFillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color)
+    (lines 13-16)
+    - Clip to the physical panel bounds, set the controller address window,
+      stream RGB565 pixels (byte-swap if the panel expects high byte first over
+      SPI), and handle CS/DC transitions. This is the single pixel sink used by
+      lcdFillScreen (lines 107-110) and all rounded rect, circle, line,
+      triangle, icon, and text drawing primitives.
+  lcdBlitMono(int16_t x, int16_t y, int16_t w, int16_t h,
+              const uint8_t *bitmap, uint16_t fg, uint16_t bg) (lines 17-21)
+    - Opaque 1-bpp bitmap blit: MSB-first rows, stride = (w + 7) / 8, '1'
+      bits -> fg, '0' bits -> bg (include/lcd_driver.h:33-36). Can be a tight
+      window-write loop or per-row pixel loop; do not change font/glyph layout.
+  lcdFlush() (line 22)
+    - Complete/synchronize any pending transfer. For blocking SPI it can be
+      empty; for DMA it must wait for completion and leave the bus idle before
+      the next drawing call. Also called at the end of splash frames/updates as
+      needed by the UI.
+
+Keep the hardware-independent primitives (lines 27-386) unchanged unless you
+add optional coordinate clipping. Do not use DWT->CYCCNT or SysTick.
+
+3.3 src/local_ui.cpp (currently 1,441 lines)
+--------------------------------------------------------------------------------
+Phase 1 guard and no-op helpers: lines 57-69.
+  line 57  #if UI_PINS_VERIFIED
+  line 58  #error "Phase 2: implement verified button/buzzer/LED helpers and
+           panel backend after schematic pins are supplied"
+  line 59  #endif
+  line 61  void halUiInit() {}
+  lines 62-64  #if UI_BUTTON_COUNT >= 1 / bool halButtonRawA() { return false; }
+  lines 65-67  #if UI_BUTTON_COUNT >= 2 / bool halButtonRawB() { return false; }
+  line 68  void halBuzzerWrite(bool on) { (void)on; }
+  line 69  void halLedWrite(bool on) { (void)on; }
+Remove the #error at line 58 and implement these helpers (recommended: keep
+no-op #else versions so UI_PINS_VERIFIED 0 still builds for host tests):
+
+  halUiInit() (line 61)
+    - Called first in LocalUITask (line 1354), before lcdInit() (line 1355) and
+      lcdSetBacklight(true) (line 1356).
+    - Enable clocks for all verified button/buzzer/LED GPIO ports. Configure
+      button inputs with the correct pull (internal pull-up when
+      UI_BUTTON_ACTIVE_LOW is 1 and no external pull dominates; pull-down or
+      no-pull for active HIGH / external resistors as verified).
+    - Configure buzzer and LED outputs to their OFF levels using
+      UI_BUZZER_ACTIVE_HIGH and UI_LED_ACTIVE_HIGH.
+    - If UI_BUZZER_TYPE == 2 (passive), initialize the verified TIMx PWM
+      channel here (or lazily on first use) with prescaler/ARR/duty computed
+      from SystemCoreClock / timer clock, output initially off.
+
+  halButtonRawA() (lines 62-64, compiled when UI_BUTTON_COUNT >= 1)
+    - Read UI_BUTTON_A_PORT / UI_BUTTON_A_PIN with HAL_GPIO_ReadPin().
+    - Return true when the button is physically pressed. For active LOW
+      (UI_BUTTON_ACTIVE_LOW == 1), pressed means GPIO_PIN_RESET. Invert the
+      read for the opposite polarity.
+    - Do not debounce here. pollButton() (lines 1141-1173) debounces two
+      consecutive identical 33 ms samples (~66 ms) and measures the 800 ms
+      long press using UI_LONG_PRESS_MS.
+
+  halButtonRawB() (lines 65-67, compiled when UI_BUTTON_COUNT >= 2)
+    - Same as Button A using UI_BUTTON_B_PORT / UI_BUTTON_B_PIN.
+    - Button A/B are sampled in LocalUITask at lines 1384-1389 and passed to
+      processButtons() at line 1390 (definition lines 1186-1227):
+      * 2-button mode: A short toggles Main <-> Diagnostics; B short toggles
+        mute.
+      * 1-button mode: A short (< 800 ms) toggles Main <-> Diagnostics; A
+        hold (>= 800 ms, fires once while held) toggles mute
+        (toggleMute(), lines 1175-1181).
+
+  halBuzzerWrite(bool on) (line 68)
+    - Called only when the commanded output changes (updateFeedback(),
+      line 1299; out_valid starts false, so the first call always occurs).
+    - UI_BUZZER_TYPE == 0: no-op (no buzzer fitted).
+    - UI_BUZZER_TYPE == 1 (active buzzer): drive UI_BUZZER_PORT/UI_BUZZER_PIN
+      high or low according to on and UI_BUZZER_ACTIVE_HIGH.
+    - UI_BUZZER_TYPE == 2 (passive buzzer): on = start/configure the verified
+      TIMx PWM channel (verified pin/alternate function, ~2-4 kHz tone or the
+      datasheet-recommended frequency, 50% duty or verified drive level, timer
+      clocks derived at runtime); off = stop PWM output, disable the channel,
+      and free/de-initialize the timer as appropriate so the buzzer is not
+      left driven with DC. Never block inside this helper.
+    - Mute cuts output immediately: toggleMute() (lines 1175-1181) and
+      updateFeedback() (lines 1274-1276) cancel the active chime in the same
+      loop iteration, so the next halBuzzerWrite(false) within the 33 ms frame
+      must silence the buzzer.
+
+  halLedWrite(bool on) (line 69)
+    - Drive the extra UI LED(s) selected by UI_LED_COUNT / UI_LED_COUNT_CFG,
+      UI_LED_PORT, UI_LED_PIN, and UI_LED_ACTIVE_HIGH. If UI_LED_COUNT == 0 or
+      the type is none, keep this a no-op. If more than one extra LED is
+      fitted, extend board_ui_pins.h macros and drive all of them here.
+    - NEVER drive PF12 (owned by LEDTask heartbeat, Section 2).
+    - Called only on change (updateFeedback lines 1301-1306) and forced off
+      during splash (lines 1399-1403).
+
+Non-blocking timing rules (keep existing mechanism unchanged):
+  - taskNowMs() (lines 376-379) uses
+    (uint32_t)(xTaskGetTickCount() * (TickType_t)portTICK_PERIOD_MS).
+  - LocalUITask waits with xTaskGetTickCount() (line 1375) and
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(33)) (line 1439).
+  - Use xTaskGetTickCount() / HAL_GetTick() for time stamps; never add
+    HAL_Delay() in the recurring loop, busy-wait loops, or unbounded transfers.
+    Buzzer/LED patterns are timestamp-based and written only on change.
+  - Do not create timers (configUSE_TIMERS is 0 in include/FreeRTOSConfig.h:24),
+    do not touch SysTick, and do not read/modify DWT->CYCCNT.
+  - Keep the task free of heap allocation, stdio, and large stack locals;
+    persistent state already lives in static .bss (g_ui_state, g_ui_snapshot,
+    g_ui_aht at lines 372-374).
+
+3.4 include/ui_theme.h (only if the panel is not 240x240 or 320x240)
+--------------------------------------------------------------------------------
+- include/ui_theme.h:13 includes "board_ui_pins.h"; kLayout is computed at
+  compile time from UI_LCD_WIDTH and UI_LCD_HEIGHT at line 249
+  (uiComputeLayout(), lines 163-247).
+- 240x240 (default) and 320x240 (set UI_LCD_WIDTH 320, UI_LCD_HEIGHT 240 in
+  board_ui_pins.h:24-25) require NO edit to include/ui_theme.h. The layout
+  already adapts: header pills anchored to width (lines 175-176), vertical
+  slack for taller panels (lines 179-184), hero card (lines 186-211), 2x2 tiles
+  (lines 213-224), diagnostics cards and UI row (lines 226-242), footer (line
+  245).
+- Any other resolution, or unusual visible-window offsets that affect usable
+  columns/rows, requires editing uiComputeLayout() geometry in
+  include/ui_theme.h and re-checking the host renders and on-board fit.
+- Palette, fonts, and icon primitives do not depend on pins.
+
+3.5 docs/BOARD_INVENTORY.md & docs/LOCAL_UI.md
+--------------------------------------------------------------------------------
+docs/BOARD_INVENTORY.md (currently 24 lines):
+  - Fill the table rows (lines 5-18), replacing TBD in "Fitted?", "Tested?",
+    "Pins/bus from schematic", and "Role or exception" for at least:
+      line 11  LCD
+      line 12  Buttons
+      line 13  LED or LED matrix
+      line 14  Buzzer
+    (and any other fitted module that affects pin ownership).
+  - Update the note on line 20 with the RT-Spark schematic revision, ST-LINK
+    connection, USB UART routing, oscillator source, HAL timebase choice, and
+    memory/linker evidence. Record verified active polarities and exceptions
+    (for example: backlight tied, buzzer absent, only one button, extra LEDs
+    none).
+
+docs/LOCAL_UI.md (currently 352 lines):
+  - Update the status lines 3-6 once Phase 2 is verified and built.
+  - Update Section 5 (lines 208-243): replace TBD values with the verified
+    pins, polarities, and exceptions; keep the claimed-pins table (lines
+    233-242) accurate.
+  - Update Section 6 (lines 246-352): record the new pio Flash/RAM figures after
+    adding the real HAL/backend, actual g_min_ever_free_heap_bytes and
+    g_ui_stack_free_words measurements from hardware, any host test/render
+    changes, and tick off the on-board checklist (lines 306-352).
+  - Revisit assumptions (lines 293-304), especially clock/SPI timing and stack
+    headroom after real HAL calls.
+  - Controls/AI state tables need changes only if verified hardware differs
+    (for example, 1-button-only labels or a different panel resolution).
+
+================================================================================
+4. HARDWARE INFO TO GATHER FIRST (COPY-PASTE FILL-IN TEMPLATE)
+================================================================================
+Complete every line from the Spark-1 HW1.1 schematic and physical inspection.
+Leave nothing guessed; write "not fitted" or "N/A" explicitly where true.
+
+----- BEGIN VERIFIED PIN BLOCK ------------------------------------------------
+Board / kit                       : RT-Spark Spark-1 HW1.1
+Board silkscreen revision         :
+Schematic revision / date         :
+Verified by (name / instructor)   :
+Date verified                     :
+Exceptions / instructor notes     :
+
+--- LCD PANEL ------------------------------------------------------------------
+LCD fitted (yes/no)               :
+Controller / driver IC            :        (e.g. ST7789 / ILI9341 / GC9A01 / other)
+Resolution (width x height)       :        (e.g. 240x240 or 320x240)
+Orientation / rotation            :        (rotation 0/90/180/270, mirror x/y, portrait/landscape)
+Interface type                    :        (SPI / FSMC / parallel 8080 / other)
+Bus pins (port + pin)             :        (SCLK/SCK, MOSI/SDA, MISO; or FSMC D0-D15, WR, RD, RS/DC, NE, etc.)
+CS  (port / pin / active level)   :
+DC  (port / pin)                  :
+RST (port / pin / active level)   :        (or "tied to board reset")
+BLK (port / pin / active level)   :        (or "not fitted" / "tied on")
+Backlight driver circuit          :        (direct GPIO / NPN / PNP / MOSFET, part, notes)
+SPI clock limit / actual use      :        (max Hz, DMA yes/no, note SystemCoreClock)
+BGR vs RGB order quirk            :        (yes/no + how to fix in MADCTL/init)
+Window offset quirk               :        (x0/y0/x1/y1 offsets, or none)
+Inversion / gamma quirks          :        (color inversion, gamma sequence, notes)
+Other LCD notes                   :
+
+--- BUTTONS (UI_BUTTON_A = KEY0, UI_BUTTON_B = KEY1) ---------------------------
+Button count fitted (1 or 2)      :
+Button A / KEY0 label to display  :        (e.g. "KEY0")
+Button A port                     :
+Button A pin                      :
+Button A active level             :        (LOW = pressed reads 0 / HIGH = pressed reads 1)
+Button A external pull resistor   :        (yes/no; pull-up/pull-down, value)
+Button A hardware debounce        :        (RC parts, value, or none)
+Button A role confirmed           :        (2-btn: short = DIAG page; 1-btn: short = page, hold = MUTE)
+Button B / KEY1 label to display  :        (or "N/A" if 1 button)
+Button B port                     :
+Button B pin                      :
+Button B active level             :
+Button B external pull resistor   :
+Button B hardware debounce        :
+Button B role confirmed           :        (2-btn: short = MUTE; ignored if 1 button)
+Button notes / exceptions         :
+
+--- BUZZER --------------------------------------------------------------------
+Buzzer fitted (yes/no)            :
+Type                              :        (none / active DC / passive PWM)
+Port                              :
+Pin                               :
+On level / polarity               :        (active HIGH / active LOW)
+Driver transistor fitted          :        (yes/no; NPN/PNP/MOSFET part + notes)
+PWM timer / channel / AF (passive):        (e.g. TIMx_CHy, AF mapping)
+PWM frequency / duty notes        :        (if passive)
+Series resistor / volume notes    :
+Buzzer notes / exceptions         :
+
+--- EXTRA UI STATUS LEDS (PF12 IS EXCLUDED - owned by LEDTask) ---------------
+Extra UI LED count (0 = none)     :
+LED 1 color                       :
+LED 1 port                        :
+LED 1 pin                         :
+LED 1 active level                :        (active LOW / active HIGH)
+LED 1 series resistor / driver    :
+LED 2 (if any) color / port / pin / active level / driver :
+LED notes / exceptions            :
+PF12 excluded (yes)               :        yes - LEDTask heartbeat, src/main.cpp:26-34, 82-91
+
+--- CLOCK / BOARD NOTES -------------------------------------------------------
+Current SystemCoreClock source    :        16 MHz HSI (default; no reconfig in current firmware)
+Crystal / HSE fitted (if any)     :
+ST-LINK / upload connection       :
+USART1 PA9/PA10 CSV path          :
+Other notes                       :
+----- END VERIFIED PIN BLOCK --------------------------------------------------
+
+================================================================================
+5. BUILD, UPLOAD & ON-BOARD CHECK COMMANDS
+================================================================================
+Run from C:\Users\amaru\OneDrive\Desktop\rt-spark-edge-ai-consumer-product on
+branch feature/local-ui. The PlatformIO environment is rt_spark_f407zg
+(platformio.ini:5-11: board black_f407zg, framework stm32cube, upload_protocol =
+stlink, debug_tool = stlink, monitor_speed = 115200).
+
+Build (must finish with 0 compiler warnings):
+  pio run -e rt_spark_f407zg
+
+Upload via ST-LINK:
+  pio run -e rt_spark_f407zg -t upload
+
+If pio is not on PATH, use the full path:
+  & "C:\Users\amaru\.platformio\penv\Scripts\pio.exe" run -e rt_spark_f407zg
+  & "C:\Users\amaru\.platformio\penv\Scripts\pio.exe" run -e rt_spark_f407zg -t upload
+
+Optional serial capture of the existing 23-column CSV + "# AI_STATUS" lines at
+115200 baud, for example with:
+  pio device monitor -b 115200
+
+On-board verification checklist after upload:
+[ ] Build gate: UI_PINS_VERIFIED 1 compiles with 0 warnings; fonts/icons remain
+    in Flash (.rodata); all three Phase 2 #errors are gone; no TBD pin remains.
+[ ] Boot splash: 1.5 s splash (UI_SPLASH_MS 1500u) with three dots advancing
+    every 300 ms, then Main; no boot chime; header starts ON (unmuted) and LIVE
+    goes INIT -> LIVE after the first DiagnosticsTask cycle.
+[ ] All 7 AI states (watch g_ai_* globals; expected icon, color, text, buzzer,
+    and extra-LED pattern from docs/LOCAL_UI.md:149-157):
+    1. UNTRAINED (trained == 0 or status == 3): slate lock, N/A, silent, off.
+    2. SENSOR WAIT (status == 4, near == 0): sky caution triangle, 0/5, silent.
+    3. OCCLUDED (status == 4, near == 1): orange eye-slash, 0/5, silent.
+    4. CALIBRATING (otherwise, collecting): blue target, x/5, next segment
+       blinks every 400 ms, silent.
+    5. STUDY READY (prediction 0 active): emerald check, live x/5, silent,
+       steady extra LED if fitted.
+    6. IMPROVE LIGHTING (prediction 1 active): amber sun, single 120 ms chime
+       on entry (3 s cooldown), slow LED blink.
+    7. DESK DISTURBANCE (prediction 2 active): coral pulse, double 90/90/90 ms
+       chirp on entry (3 s cooldown), double-blink LED.
+[ ] status == 4 hides stale prediction: uiResolveAiView() (local_ui.cpp:
+    1314-1345) returns only OCCLUDED (near == 1) or SENSOR WAIT (near == 0)
+    with progress 0 whenever status == 4. Force g_ai_status = 4 with a stale
+    g_ai_prediction (0/1/2) and confirm no old prediction title, progress, or
+    chime appears; leaving status == 4 resumes normally.
+[ ] Mute cutoff: in 2-button mode KEY1 short press (or 1-button KEY0 hold >=
+    800 ms, UI_LONG_PRESS_MS 800u) toggles ON <-> MUTE. During an active chime,
+    pressing mute stops buzzer output within one 33 ms frame. State changes
+    while muted are silent and do not replay on unmute; reset returns unmuted.
+    Footer hint matches UI_BUTTON_A_LABEL / UI_BUTTON_B_LABEL.
+[ ] AHT21 glitch hold: TEMP / RH tile holds the last valid T RH value across
+    the ~100 ms internal glitch before each 2 s conversion (no flicker or
+    blanking); ERR n badge appears only while g_aht_error_code != 0; negative
+    values show like -5.3C; -5 centi prints 0.0C, never -0.0C.
+[ ] Diagnostics screen: KEY0 toggles Main <-> Diagnostics (2-button short or
+    1-button short). Six cards AP3216C, ICM20608, AHT21, AI, UART1, RTOS show
+    live values; pills match OK/WAIT/ERR rules; cards refresh at 4 Hz and only
+    changed cards redraw; UI row shows "DIAG mute <0|1> last <event>"; footer
+    shows BACK / MUTE hints.
+[ ] PF12 heartbeat + intact 23-column USART1 CSV: the on-board PF12 red LED
+    still toggles every 500 ms (LEDTask), and USART1 PA9/PA10 at 115200 still
+    emits the 23-column CSV plus "# AI_STATUS,..." every 5th log with no new
+    UART errors and no pin conflict with the UI.
+[ ] g_boot_error == 0: check ST-LINK watch and the Diagnostics RTOS card
+    ("boot 0"). A failure to create LocalUITask sets g_boot_error = 12
+    (src/main.cpp:133-135); HAL/heap/stack hook errors use other codes.
+[ ] g_min_ever_free_heap_bytes headroom: FreeRTOS heap is 16,384 B
+    (include/FreeRTOSConfig.h:16); Phase 1 left an estimated ~1.9 KB free
+    before Phase 2 HAL (docs/LOCAL_UI.md:269-278; LocalUITask reserves 2,048 B
+    stack + TCB ~92 B). Watch g_free_heap_bytes / g_min_ever_free_heap_bytes
+    and the RTOS card "heap"/"min" fields under real SPI/FSMC/DMA and buzzer
+    use; verify comfortable headroom remains.
+[ ] g_ui_stack_free_words headroom: LocalUITask has a 512-word (2,048 B) stack
+    (src/main.cpp:133). Before real HAL calls, the worst static frame chain is
+    288 B: LocalUITask 120 + drawHeroCard 48 + drawProgressRow 72 + uiDrawText
+    48 (docs/LOCAL_UI.md:24 and 275-278). DiagnosticsTask refreshes
+    g_ui_stack_free_words every 2 s (src/main.cpp:56-58, 59); check it and the
+    Diagnostics RTOS card "ui" field in words. Do not raise the stack unless
+    the runtime high-water mark proves it is needed.
+[ ] Variants if fitted: 1-button build (UI_BUTTON_COUNT_CFG 1: short = page,
+    hold = mute, footer PAGE HOLD: MUTE, events KEY:PAGE / KEY:MUTE) and
+    320x240 panel (UI_LCD_WIDTH 320, UI_LCD_HEIGHT 240: no clipping, 150-px
+    columns, 18-px capped progress segments).
+[ ] Existing behavior regression check: AP3216C/ICM20608/AHT21 readings, AI
+    status/progress, and USART1 CSV are unchanged (docs/LOCAL_UI.md:306-352).
+
+================================================================================
+6. READY-TO-PASTE OPENCODE PROMPT FOR PHASE 2
+================================================================================
+Paste this prompt into OpenCode together with your completed Section 4 pin
+block (replace the <PASTE ...> line with the whole BEGIN/END block).
+
+----- BEGIN OPENCODE PROMPT ---------------------------------------------------
+Work in C:\Users\amaru\OneDrive\Desktop\rt-spark-edge-ai-consumer-product on
+branch feature/local-ui.
+
+Implement Phase 2 of the StudySense local UI using ONLY the verified pin block
+pasted below. Do not guess any pin, active level, bus, or timer channel. If a
+required value is missing, or a pin conflicts with the claimed resources
+(PF12 LEDTask; PF0/PF1 I2C2; PE0/PE1 AHT21 soft I2C; PA9/PA10 USART1; SysTick;
+DWT->CYCCNT), stop and ask instead of inventing a value.
+
+Local-only rule: do NOT git commit, do NOT git push, do NOT open a PR, and do
+NOT stage anything.
+
+Do this:
+1. Fill include/board_ui_pins.h: set UI_LCD_WIDTH/UI_LCD_HEIGHT, replace every
+   TBD in the Phase 2 table (LCD, buttons, buzzer, extra LEDs), update labels
+   and polarities, and extend macros (for example per-pin LCD ports or indexed
+   LEDs) if the verified hardware needs it. Leave UI_PINS_VERIFIED 0 while
+   editing.
+2. Implement the five LCD pixel-backend functions in src/lcd_driver.cpp
+   (lcdInit, lcdSetBacklight, lcdFillRect, lcdBlitMono, lcdFlush) for the
+   verified controller/bus/rotation/backlight and any BGR/offset/inversion
+   quirks. Handle RGB565 byte order, bounds clipping, and DMA/blocking flush.
+3. Implement the no-op helpers in src/local_ui.cpp: halUiInit, halButtonRawA,
+   halButtonRawB, halBuzzerWrite, halLedWrite. Button helpers return true when
+   pressed using the verified active level (debounce stays in pollButton()).
+   For a passive buzzer, start TIMx PWM in halBuzzerWrite(true) using runtime
+   clock-derived timing and stop/free the PWM on false; active buzzer drives a
+   GPIO level. Extra LEDs exclude PF12. Remove all three Phase 2 #error guards
+   (local_ui.cpp:58, lcd_driver.cpp:24, board_ui_pins.h:72), then set
+   UI_PINS_VERIFIED to 1.
+4. Keep the UI non-blocking: xTaskGetTickCount()/HAL_GetTick()/vTaskDelayUntil(),
+   no HAL_Delay in the loop, no new timers (configUSE_TIMERS 0), no dynamic
+   allocation, no DWT->CYCCNT or SysTick changes. Derive SPI/FSMC/PWM timing
+   from SystemCoreClock/HAL clock queries at runtime, never assumed clocks.
+5. Adjust include/ui_theme.h ONLY if the verified resolution is not 240x240 or
+   320x240. Do not edit include/studysense_model_generated.h,
+   include/FreeRTOSConfig.h, or platformio.ini. Do not touch existing sensors,
+   AI task, PF12 heartbeat, or USART1 CSV behavior.
+6. Update docs/BOARD_INVENTORY.md and docs/LOCAL_UI.md with the verified pins,
+   active polarities, exceptions, new memory/stack figures, and on-board checks.
+7. Run `pio run -e rt_spark_f407zg` and require 0 warnings. Report changed
+   files, Flash/RAM usage, and what remains to verify on the physical board.
+
+Verified pin block:
+<PASTE YOUR COMPLETED SECTION 4 BEGIN/END VERIFIED PIN BLOCK HERE>
+----- END OPENCODE PROMPT -----------------------------------------------------
